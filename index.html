@@ -212,6 +212,11 @@ const ACC = {
 const CATLABEL = {push:'Push', pull:'Pull', arms:'Arms', traps:'Traps & Carries', legs:'Lower Body', core:'Core'};
 /* non-negotiable movement paired with FSL each day */
 const LOCKED_PULL = {press:'Neutral-Grip Pullups', bench:'Pendlay Row', dl:'Step-Up', squat:'Lunge'};
+/* days where the non-negotiable slot can be swapped between equivalent movements */
+const PULL_CHOICES = {bench:['Pendlay Row','Chest-Supported Machine Row','Chest-Supported DB Row','Dumbbell Row']};
+/* elitefts Pro line bands (41" loops), light to heavy — Micro and Light are both orange */
+const BANDS = ['Orange (Micro)','Red (Mini)','Green (Monster Mini)','Orange (Light)','Gray (Average)','Blue (Strong)','Black (Mammoth)'];
+const isBand = n => /\bband/i.test(n||'');
 const UNILATERAL = new Set(['Step-Up','Lunge']);
 const DAY_SLOTS = {press:['push','arms'], bench:['push','arms'], dl:['traps','core'], squat:['traps','core']};
 const PLATES = [45,25,10,5,2.5];
@@ -229,6 +234,7 @@ function defaults(){
     pointer:{cycle:1,week:0,day:0},
     pullupWeight:0,
     pendlayWeight:'',
+    pullChoice:{},
     history:[],
     draft:null,
     locks:{cycle:0,map:{}},
@@ -275,7 +281,7 @@ function todayISO(){const d=new Date();return d.toISOString().slice(0,10);}
 function fmtDate(iso){const [y,m,d]=iso.split('-');return `${+m}/${+d}/${String(y).slice(2)}`;}
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,7);}
 /* ---- units: state/history are always lb; kg is an entry/display layer ---- */
-const BB_MOVES=new Set(['Pendlay Row','Neutral-Grip Pullups','Neutral-Grip Pullups (extra)','Chin-Ups (Belt)',
+const BB_MOVES=new Set(['Pendlay Row','Chest-Supported Machine Row','Neutral-Grip Pullups','Neutral-Grip Pullups (extra)','Chin-Ups (Belt)',
   'Weighted Dips (Belt)','Barbell Curl','EZ Bar Curl','EZ Bar Skullcrushers','Skullcrushers (Swiss Bar)',
   'Barbell RDL','Hip Thrust','Trap Bar Shrug','Barbell Shrug','Landmine Press','Half-Kneeling Landmine Press',
   'Landmine (Meadows) Row','Landmine Rotation','Step-Up','Lunge']);
@@ -440,8 +446,9 @@ function blankDraft(liftId){
   if(S.override){
     return {liftId, date:todayISO(), ov:S.override.type, checks:[false,false,false], tmReps:'', notes:''};
   }
-  const lk=LOCKED_PULL[liftId];
-  const lkW=liftId==='press'?S.pullupWeight:liftId==='bench'?S.pendlayWeight:((lastUse(lk)||{}).weight);
+  const pc=(S.pullChoice||{})[liftId];
+  const lk=pc&&(PULL_CHOICES[liftId]||[]).includes(pc)?pc:LOCKED_PULL[liftId];
+  const lkW=pullStartWeight(liftId,lk);
   const d={liftId, date:todayISO(), main:[false,false,false], amrap:'', fsl:[false,false,false,false,false],
     pull:lk?{name:lk, weight:lkW||'', reps:['','','','','']}:null,
     acc:{}, notes:''};
@@ -451,6 +458,11 @@ function blankDraft(liftId){
     d.acc[cat]=newAcc(locked,u);
   }
   return d;
+}
+function pullStartWeight(liftId,name){
+  if(liftId==='press') return S.pullupWeight;
+  if(name==='Pendlay Row') return S.pendlayWeight;
+  return (lastUse(name)||{}).weight;
 }
 /* fresh accessory slot: carries last load forward and matches last session's set count (default 3) */
 function newAcc(name,u){
@@ -589,7 +601,10 @@ function renderToday(){
     const uni=UNILATERAL.has(d.pull.name), pbb=isBB(d.pull.name);
     html+=`<div class="accslot">
       <div class="cat">${uni?'Single-leg — non-negotiable · reps per leg':'Pull — non-negotiable'}</div>
-      <div class="row"><b class="grow">${d.pull.name}</b>
+      <div class="row">${PULL_CHOICES[d.liftId]
+        ?`<select class="grow" id="pullSel">${PULL_CHOICES[d.liftId].map(n=>
+            `<option ${n===d.pull.name?'selected':''}>${esc(n)}</option>`).join('')}</select>`
+        :`<b class="grow">${d.pull.name}</b>`}
         <input type="number" inputmode="decimal" style="width:92px" id="pullWt"
           placeholder="${d.liftId==='press'?'+':''}${pbb?unitLabel():'load'}" value="${esc(pbb?wOut(d.pull.weight):d.pull.weight)}"></div>
       ${pullupHint?`<div class="banner">${pullupHint}</div>`:''}
@@ -615,8 +630,12 @@ function renderToday(){
         ${accOptions(cat,a.name)}
       </select>`;
     }
-    html+=`<div class="acc-inputs">
-        <input type="number" inputmode="decimal" data-accwt="${cat}" placeholder="${BW_MOVES.has(a.name)?`+${unitLabel()} added (0 = bodyweight)`:`load${bb?` (${unitLabel()})`:''}`}" value="${esc(bb?wOut(a.weight):a.weight)}">
+    html+=`<div class="acc-inputs">${isBand(a.name)
+        ?`<select data-accband="${cat}">
+            <option value="">— band —</option>
+            ${BANDS.map(b=>`<option ${a.weight===b?'selected':''}>${esc(b)}</option>`).join('')}
+          </select>`
+        :`<input type="number" inputmode="decimal" data-accwt="${cat}" placeholder="${BW_MOVES.has(a.name)?`+${unitLabel()} added (0 = bodyweight)`:`load${bb?` (${unitLabel()})`:''}`}" value="${esc(bb?wOut(a.weight):a.weight)}">`}
       </div>
       <div class="repgrid">${sets.map((r,i)=>
         `<input type="number" inputmode="numeric" data-accset="${cat}:${i}" placeholder="s${i+1}" value="${esc(r)}">`).join('')}
@@ -653,8 +672,11 @@ function renderToday(){
   document.querySelectorAll('[data-accsel]').forEach(sel=>sel.onchange=()=>{
     const c=sel.dataset.accsel;
     const prevW=d.acc[c]&&d.acc[c].weight;
+    const prevBand=d.acc[c]&&isBand(d.acc[c].name);
     d.acc[c]=newAcc(sel.value,sel.value?lastUse(sel.value):null);
-    if(prevW&&!d.acc[c].weight) d.acc[c].weight=prevW;
+    /* carry a typed load across a swap, but never a band into a load slot or vice versa */
+    if(prevW&&!d.acc[c].weight&&prevBand===isBand(sel.value)) d.acc[c].weight=prevW;
+    if(!isBand(sel.value)&&isNaN(+d.acc[c].weight)) d.acc[c].weight='';
     save();keepScroll(render);});
   document.querySelectorAll('[data-swap]').forEach(b=>b.onclick=()=>{
     const c=b.dataset.swap;delete S.locks.map[lockKey(d.liftId,c)];
@@ -663,6 +685,16 @@ function renderToday(){
   document.querySelectorAll('[data-accwt]').forEach(inp=>inp.oninput=()=>{
     const c=inp.dataset.accwt;
     d.acc[c].weight=isBB(d.acc[c].name)?wIn(inp.value):inp.value;save();});
+  document.querySelectorAll('[data-accband]').forEach(sel=>sel.onchange=()=>{
+    d.acc[sel.dataset.accband].weight=sel.value;save();});
+  const ps=$('#pullSel');
+  if(ps) ps.onchange=()=>{
+    const n=ps.value;
+    if(!S.pullChoice) S.pullChoice={};
+    S.pullChoice[d.liftId]=n;
+    d.pull={name:n, weight:pullStartWeight(d.liftId,n)||'', reps:['','','','','']};
+    save();keepScroll(render);
+  };
   document.querySelectorAll('[data-accset]').forEach(inp=>inp.oninput=()=>{
     const [c,i]=inp.dataset.accset.split(':');accSets(d.acc[c])[+i]=inp.value;save();});
   document.querySelectorAll('[data-addset]').forEach(b=>b.onclick=()=>{
@@ -963,7 +995,7 @@ function finishSession(d,wts){
   S.history.push(entry);
   queueLastEntry();
   if(d.liftId==='press'&&d.pull) S.pullupWeight=+d.pull.weight||0;
-  if(d.liftId==='bench'&&d.pull) S.pendlayWeight=d.pull.weight;
+  if(d.liftId==='bench'&&d.pull&&d.pull.name==='Pendlay Row') S.pendlayWeight=d.pull.weight;
   /* lock accessory picks for the cycle */
   for(const a of entry.acc){
     const k=lockKey(d.liftId,a.cat);
