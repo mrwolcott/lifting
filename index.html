@@ -70,7 +70,8 @@
   .accslot:first-child{border-top:none;padding-top:0;margin-top:0}
   .cat{font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);margin-bottom:6px}
   .acc-inputs{display:flex;gap:8px;margin-top:8px}
-  .acc-inputs input{width:100%}
+  .acc-inputs input{width:100%;flex:1;min-width:0}
+  .acc-inputs select{flex:1.5;min-width:0}
   .lockrow{display:flex;align-items:center;gap:8px}
   .lockrow b{flex:1;font-size:15px}
   .lastuse{font-size:12px;color:var(--muted);margin-top:6px}
@@ -217,6 +218,11 @@ const PULL_CHOICES = {bench:['Pendlay Row','Chest-Supported Machine Row','Chest-
 /* elitefts Pro line bands (41" loops), light to heavy — Micro and Light are both orange */
 const BANDS = ['Orange (Micro)','Red (Mini)','Green (Monster Mini)','Orange (Light)','Gray (Average)','Blue (Strong)','Black (Mammoth)'];
 const isBand = n => /\bband/i.test(n||'');
+/* band color: own field, or (older entries) a color stored in the load field */
+const bandOf = x => !x ? '' : (x.band || (x.weight && isNaN(+x.weight) ? String(x.weight) : ''));
+/* numeric load only; ignores a color left in the load field by older entries */
+const loadOf = x => (!x || x.weight === '' || x.weight == null || isNaN(+x.weight)) ? '' : x.weight;
+const withBand = (txt, band) => band ? (txt ? `${txt} · ${band}` : band) : txt;
 const UNILATERAL = new Set(['Step-Up','Lunge']);
 const DAY_SLOTS = {press:['push','arms'], bench:['push','arms'], dl:['traps','core'], squat:['traps','core']};
 const PLATES = [45,25,10,5,2.5];
@@ -398,7 +404,7 @@ function lastUse(name){
     if(h.pull&&h.pull.name===name&&h.pull.reps.length)
       return {weight:h.pull.weight,repsArr:h.pull.reps,date:h.date};
     const a=(h.acc||[]).find(x=>x.name===name&&(x.reps||x.weight||(x.sets&&x.sets.length)));
-    if(a) return {weight:a.weight,reps:a.reps,repsArr:a.sets&&a.sets.length?a.sets:null,date:a.date||h.date};
+    if(a) return {weight:loadOf(a),band:bandOf(a),reps:a.reps,repsArr:a.sets&&a.sets.length?a.sets:null,date:a.date||h.date};
   }
   return null;
 }
@@ -414,8 +420,8 @@ function exerciseLog(name){
       if(a.name!==name) continue;
       const sets=a.sets&&a.sets.length?a.sets.map(Number):null;
       const total=sets?sets.reduce((x,y)=>x+y,0):(+a.reps||0);
-      if(!total&&!a.weight) continue;
-      out.push({date:h.date,weight:a.weight,sets,total,bw:h.bw});
+      if(!total&&!loadOf(a)&&!bandOf(a)) continue;
+      out.push({date:h.date,weight:loadOf(a),band:bandOf(a),sets,total,bw:h.bw});
     }
   }
   return out;
@@ -433,7 +439,7 @@ function lastUseText(name){
   const hasW=u.weight!==''&&u.weight!=null&&+u.weight!==0;
   const load=hasW?(isBB(name)?` @ ${wOut(u.weight)} ${unitLabel()}`:` @ ${u.weight}`):'';
   const reps=u.repsArr?u.repsArr.join('/'):(u.reps?`${u.reps} reps`:'');
-  return `Last: ${reps}${load} (${fmtDate(u.date)})`;
+  return `Last: ${reps}${load}${u.band?` · ${u.band}`:''} (${fmtDate(u.date)})`;
 }
 
 /* Draft */
@@ -467,7 +473,7 @@ function pullStartWeight(liftId,name){
 /* fresh accessory slot: carries last load forward and matches last session's set count (default 3) */
 function newAcc(name,u){
   const n=u&&u.repsArr?Math.min(8,Math.max(1,u.repsArr.length)):3;
-  return {name:name||'', weight:u&&u.weight!==''&&u.weight!=null?u.weight:'', sets:Array(n).fill('')};
+  return {name:name||'', weight:u&&u.weight!==''&&u.weight!=null?u.weight:'', band:u&&u.band||'', sets:Array(n).fill('')};
 }
 function accSets(a){                 /* older drafts stored a single total */
   if(!a.sets) a.sets=['','',''];
@@ -476,7 +482,8 @@ function accSets(a){                 /* older drafts stored a single total */
 function accSummary(a){
   const sets=a.sets&&a.sets.some(s=>s!=='')?a.sets.filter(s=>s!==''):null;
   const reps=sets?sets.join('/'):(a.reps?`×${a.reps}`:'');
-  return `${a.name} ${reps}${a.weight?` @ ${loadText(a.name,a.weight)}`:''}`.trim();
+  const lt=loadOf(a)?loadText(a.name,loadOf(a)):'';
+  return withBand(`${a.name} ${reps}${lt?` @ ${lt}`:''}`.trim(), bandOf(a));
 }
 function getDraft(){
   const cur=LIFTS[S.override?S.override.day:S.pointer.day].id;
@@ -630,12 +637,13 @@ function renderToday(){
         ${accOptions(cat,a.name)}
       </select>`;
     }
-    html+=`<div class="acc-inputs">${isBand(a.name)
-        ?`<select data-accband="${cat}">
+    if(a.weight&&isNaN(+a.weight)){a.band=a.band||a.weight;a.weight='';}   /* older drafts kept the color in the load field */
+    const bandSel=isBand(a.name)?`<select data-accband="${cat}">
             <option value="">— band —</option>
-            ${BANDS.map(b=>`<option ${a.weight===b?'selected':''}>${esc(b)}</option>`).join('')}
-          </select>`
-        :`<input type="number" inputmode="decimal" data-accwt="${cat}" placeholder="${BW_MOVES.has(a.name)?`+${unitLabel()} added (0 = bodyweight)`:`load${bb?` (${unitLabel()})`:''}`}" value="${esc(bb?wOut(a.weight):a.weight)}">`}
+            ${BANDS.map(b=>`<option ${a.band===b?'selected':''}>${esc(b)}</option>`).join('')}
+          </select>`:'';
+    html+=`<div class="acc-inputs">${bandSel}
+        <input type="number" inputmode="decimal" data-accwt="${cat}" placeholder="${BW_MOVES.has(a.name)?`+${unitLabel()} added (0 = bodyweight)`:isBand(a.name)?'load (if any)':`load${bb?` (${unitLabel()})`:''}`}" value="${esc(bb?wOut(a.weight):a.weight)}">
       </div>
       <div class="repgrid">${sets.map((r,i)=>
         `<input type="number" inputmode="numeric" data-accset="${cat}:${i}" placeholder="s${i+1}" value="${esc(r)}">`).join('')}
@@ -674,9 +682,9 @@ function renderToday(){
     const prevW=d.acc[c]&&d.acc[c].weight;
     const prevBand=d.acc[c]&&isBand(d.acc[c].name);
     d.acc[c]=newAcc(sel.value,sel.value?lastUse(sel.value):null);
-    /* carry a typed load across a swap, but never a band into a load slot or vice versa */
-    if(prevW&&!d.acc[c].weight&&prevBand===isBand(sel.value)) d.acc[c].weight=prevW;
-    if(!isBand(sel.value)&&isNaN(+d.acc[c].weight)) d.acc[c].weight='';
+    /* carry a typed load across a swap between the same kind of movement */
+    if(prevW&&!isNaN(+prevW)&&!d.acc[c].weight&&prevBand===isBand(sel.value)) d.acc[c].weight=prevW;
+    if(isNaN(+d.acc[c].weight)) d.acc[c].weight='';
     save();keepScroll(render);});
   document.querySelectorAll('[data-swap]').forEach(b=>b.onclick=()=>{
     const c=b.dataset.swap;delete S.locks.map[lockKey(d.liftId,c)];
@@ -686,7 +694,7 @@ function renderToday(){
     const c=inp.dataset.accwt;
     d.acc[c].weight=isBB(d.acc[c].name)?wIn(inp.value):inp.value;save();});
   document.querySelectorAll('[data-accband]').forEach(sel=>sel.onchange=()=>{
-    d.acc[sel.dataset.accband].weight=sel.value;save();});
+    d.acc[sel.dataset.accband].band=sel.value;save();});
   const ps=$('#pullSel');
   if(ps) ps.onchange=()=>{
     const n=ps.value;
@@ -985,7 +993,7 @@ function finishSession(d,wts){
     pull:d.pull?{name:d.pull.name,weight:d.pull.weight,reps:d.pull.reps.filter(r=>r!=='').map(Number)}:null,
     acc:Object.entries(d.acc).filter(([cat,a])=>a.name&&DAY_SLOTS[d.liftId].includes(cat)).map(([cat,a])=>{
       const sets=accSets(a).filter(r=>r!=='').map(Number);
-      return {cat,name:a.name,weight:a.weight,sets,reps:sets.length?sets.reduce((x,y)=>x+y,0):(a.reps||'')};
+      return {cat,name:a.name,weight:loadOf(a),band:isBand(a.name)?bandOf(a):'',sets,reps:sets.length?sets.reduce((x,y)=>x+y,0):(a.reps||'')};
     }),
     notes:d.notes,
     durationMin:takeDuration(),
@@ -1037,7 +1045,7 @@ function entryToRow(h){
     topWeight:h.topWeight, amrap:h.amrap||'', e1rm:h.e1rm||'', fslDone:h.fslDone,
     pullName:h.pull?h.pull.name:'', pullWeight:h.pull?h.pull.weight:'',
     pullReps:h.pull?h.pull.reps.join('/'):'',
-    accessories:(h.acc||[]).map(a=>`${a.name} ${a.sets&&a.sets.length?a.sets.join('/'):(a.reps||'?')}${a.weight?`@${a.weight}`:''}`).join(' | '),
+    accessories:(h.acc||[]).map(a=>`${a.name} ${a.sets&&a.sets.length?a.sets.join('/'):(a.reps||'?')}${loadOf(a)?`@${loadOf(a)}`:''}${bandOf(a)?` [${bandOf(a)}]`:''}`).join(' | '),
     notes:h.notes||'',
     durationMin:h.durationMin||'',
     recovery:h.recovery===0?0:(h.recovery||''),
@@ -1161,7 +1169,7 @@ function renderExHist(){
     <div class="card"><h2>Sessions</h2>
       ${[...log].reverse().map(e=>`<div class="exlog">
         <span class="dt">${fmtDate(e.date)}</span>
-        <span class="grow">${e.sets?`${e.sets.length} × ${e.sets.join('/')}`:`${e.total} total`}${loadText(name,e.weight)?` @ ${loadText(name,e.weight)}`:''}</span>
+        <span class="grow">${withBand(`${e.sets?`${e.sets.length} × ${e.sets.join('/')}`:`${e.total} total`}${loadText(name,e.weight)?` @ ${loadText(name,e.weight)}`:''}`,e.band)}</span>
         <span class="vol">${hasLoad&&(bwm||+e.weight>0)?exVolume(name,e).toLocaleString():`${e.total} reps`}</span>
       </div>`).join('')}
     </div>`;
@@ -1172,7 +1180,7 @@ function renderExHist(){
   document.querySelectorAll('[data-pt]').forEach(c=>c.onclick=()=>{
     const e=log[+c.dataset.pt];
     const lt=loadText(name,e.weight);
-    $('#chartCap').innerHTML=`<b>${fmtDate(e.date)}</b> · ${e.sets?e.sets.join('/'):`${e.total} reps`}${lt?` @ ${lt}`:''} · `+
+    $('#chartCap').innerHTML=`<b>${fmtDate(e.date)}</b> · ${e.sets?e.sets.join('/'):`${e.total} reps`}${lt?` @ ${lt}`:''}${e.band?` · ${e.band}`:''} · `+
       (EXMETRIC==='vol'?`volume ${exVolume(name,e).toLocaleString()}${bwm?` (bw ${isBB(name)?wOut(sessBW(e))+' '+unitLabel():sessBW(e)})`:''}`:`${e.total} reps`);
   });
 }
