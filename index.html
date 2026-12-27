@@ -72,6 +72,8 @@
   .acc-inputs{display:flex;gap:8px;margin-top:8px}
   .acc-inputs input{width:100%;flex:1;min-width:0}
   .acc-inputs select{flex:1.5;min-width:0}
+  .unitbtn{flex:0 0 46px;border:1px solid var(--line);background:var(--card2);color:var(--accent);border-radius:10px;font-size:14px;font-weight:700;padding:0;align-self:stretch;min-height:40px}
+  .locseg{max-width:200px;margin:6px 0 8px}
   .lockrow{display:flex;align-items:center;gap:8px}
   .lockrow b{flex:1;font-size:15px}
   .lastuse{font-size:12px;color:var(--muted);margin-top:6px}
@@ -212,7 +214,11 @@ const ACC = {
 };
 const CATLABEL = {push:'Push', pull:'Pull', arms:'Arms', traps:'Traps & Carries', legs:'Lower Body', core:'Core'};
 /* non-negotiable movement paired with FSL each day */
-const LOCKED_PULL = {press:'Neutral-Grip Pullups', bench:'Pendlay Row', dl:'Step-Up', squat:'Lunge'};
+const LOCKED_PULL = {press:'Neutral-Grip Pullups', bench:'Pendlay Row', dl:'Step-Up', squat:'Walking Lunges'};
+/* home-gym stand-ins for a non-negotiable movement (Gym | Home toggle on that slot) */
+const HOME_ALT = {'Walking Lunges':'Bulgarian Split Squats'};
+/* renamed movements: history, notes and settings are moved to the new name on load */
+const RENAMES = {'Lunge':'Walking Lunges'};
 /* days where the non-negotiable slot can be swapped between equivalent movements */
 const PULL_CHOICES = {bench:['Pendlay Row','Chest-Supported Machine Row','Chest-Supported DB Row','Dumbbell Row']};
 /* elitefts Pro line bands (41" loops), light to heavy — Micro and Light are both orange */
@@ -223,7 +229,7 @@ const bandOf = x => !x ? '' : (x.band || (x.weight && isNaN(+x.weight) ? String(
 /* numeric load only; ignores a color left in the load field by older entries */
 const loadOf = x => (!x || x.weight === '' || x.weight == null || isNaN(+x.weight)) ? '' : x.weight;
 const withBand = (txt, band) => band ? (txt ? `${txt} · ${band}` : band) : txt;
-const UNILATERAL = new Set(['Step-Up','Lunge']);
+const UNILATERAL = new Set(['Step-Up','Walking Lunges','Bulgarian Split Squats']);
 const DAY_SLOTS = {press:['push','arms'], bench:['push','arms'], dl:['traps','core'], squat:['traps','core']};
 const PLATES = [45,25,10,5,2.5];
 const KG_PLATES = [20,10,5,2.5];
@@ -250,6 +256,7 @@ function defaults(){
     rack:{press:{h:'',s:''},dl:{h:'',s:''},bench:{h:'',s:''},squat:{h:'',s:''}},
     accEdits:{removed:{push:[],pull:[],arms:[],traps:[],legs:[],core:[]},
               added:{push:[],pull:[],arms:[],traps:[],legs:[],core:[]}},
+    exUnit:{},              /* per-movement load unit override: {name:'lb'|'kg'} */
     keepAwake:true,
     bodyweight:225,
     timer:{acc:0,startTs:null},
@@ -265,10 +272,21 @@ function loadState(){
     if(raw){
       const st=Object.assign(defaults(),JSON.parse(raw));
       if(+st.rounding!==5&&+st.rounding!==10) st.rounding=5; /* 2.5 lb option retired */
+      migrateNames(st);
       return st;
     }
   }catch(e){storageOK=false;}
   return defaults();
+}
+function migrateNames(st){
+  const rn=n=>RENAMES[n]||n;
+  const fix=e=>{ if(!e) return; if(e.pull) e.pull.name=rn(e.pull.name);
+    if(Array.isArray(e.acc)) e.acc.forEach(a=>a.name=rn(a.name));
+    else if(e.acc) Object.values(e.acc).forEach(a=>{if(a) a.name=rn(a.name);}); };
+  (st.history||[]).forEach(fix); fix(st.draft);
+  for(const k of ['exNotes','exUnit']){ const o=st[k]; if(!o) continue;
+    for(const old in RENAMES) if(old in o){ if(!(RENAMES[old] in o)) o[RENAMES[old]]=o[old]; delete o[old]; } }
+  for(const o of [st.pullChoice, st.locks&&st.locks.map]) if(o) for(const k in o) o[k]=rn(o[k]);
 }
 let S=loadState();
 function save(){ try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){storageOK=false;} }
@@ -290,7 +308,7 @@ function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2
 const BB_MOVES=new Set(['Pendlay Row','Chest-Supported Machine Row','Neutral-Grip Pullups','Neutral-Grip Pullups (extra)','Chin-Ups (Belt)',
   'Weighted Dips (Belt)','Barbell Curl','EZ Bar Curl','EZ Bar Skullcrushers','Skullcrushers (Swiss Bar)',
   'Barbell RDL','Hip Thrust','Trap Bar Shrug','Barbell Shrug','Landmine Press','Half-Kneeling Landmine Press',
-  'Landmine (Meadows) Row','Landmine Rotation','Step-Up','Lunge']);
+  'Landmine (Meadows) Row','Landmine Rotation','Step-Up','Walking Lunges','Bulgarian Split Squats']);
 /* bodyweight movements: volume = (bodyweight + added load) x reps */
 const BW_MOVES=new Set(['Neutral-Grip Pullups','Neutral-Grip Pullups (extra)','Chin-Ups (Belt)','Weighted Dips (Belt)']);
 function isBB(n){
@@ -299,6 +317,18 @@ function isBB(n){
   if(a) for(const c in a){ if((a[c]||[]).some(it=>it.n===n&&it.bb)) return true; }
   return false;
 }
+/* per-movement load unit: an override set with the lb/kg button wins; otherwise barbell-loaded
+   movements follow the session lb/kg toggle and everything else (dumbbells etc.) is lb */
+function exUnit(n){ const o=(S.exUnit||{})[n]; if(o==='kg'||o==='lb') return o; return isBB(n)&&S.kgMode?'kg':'lb'; }
+function exOut(n,lb){                                            /* stored lb -> display in that movement's unit */
+  if(lb===''||lb==null||isNaN(+lb)) return lb;
+  return exUnit(n)==='kg'? +(+lb*LB2KG).toFixed(1) : +(+lb).toFixed(1);
+}
+function exIn(n,val){                                            /* typed value -> stored lb */
+  if(val===''||val==null) return '';
+  return exUnit(n)==='kg'? +(+val/LB2KG).toFixed(2) : +val;
+}
+const unitBtn=(n,key)=>`<button class="unitbtn" data-unit="${esc(key)}" aria-label="switch lb/kg for ${esc(n)}">${exUnit(n)}</button>`;
 function accList(cat){
   const rem=new Set((S.accEdits.removed[cat])||[]);
   return ACC[cat].filter(it=>!rem.has(it.n)).concat(S.accEdits.added[cat]||[]);
@@ -429,7 +459,7 @@ function exerciseLog(name){
 function loadText(name,w){
   if(w===''||w==null||+w===0) return BW_MOVES.has(name)?'bodyweight':'';
   const pre=BW_MOVES.has(name)?'+':'';
-  return isBB(name)?`${pre}${wOut(w)} ${unitLabel()}`:`${pre}${w}`;
+  return `${pre}${exOut(name,w)} ${exUnit(name)}`;
 }
 function histBtn(name){
   return `<button class="btn ghost small hbtn" data-exhist="${esc(name)}">history</button>`;
@@ -437,7 +467,7 @@ function histBtn(name){
 function lastUseText(name){
   const u=lastUse(name); if(!u) return '';
   const hasW=u.weight!==''&&u.weight!=null&&+u.weight!==0;
-  const load=hasW?(isBB(name)?` @ ${wOut(u.weight)} ${unitLabel()}`:` @ ${u.weight}`):'';
+  const load=hasW?` @ ${exOut(name,u.weight)} ${exUnit(name)}`:'';
   const reps=u.repsArr?u.repsArr.join('/'):(u.reps?`${u.reps} reps`:'');
   return `Last: ${reps}${load}${u.band?` · ${u.band}`:''} (${fmtDate(u.date)})`;
 }
@@ -453,7 +483,7 @@ function blankDraft(liftId){
     return {liftId, date:todayISO(), ov:S.override.type, checks:[false,false,false], tmReps:'', notes:''};
   }
   const pc=(S.pullChoice||{})[liftId];
-  const lk=pc&&(PULL_CHOICES[liftId]||[]).includes(pc)?pc:LOCKED_PULL[liftId];
+  const lk=pc&&pullOptions(liftId).includes(pc)?pc:LOCKED_PULL[liftId];
   const lkW=pullStartWeight(liftId,lk);
   const d={liftId, date:todayISO(), main:[false,false,false], amrap:'', fsl:[false,false,false,false,false],
     pull:lk?{name:lk, weight:lkW||'', reps:['','','','','']}:null,
@@ -464,6 +494,10 @@ function blankDraft(liftId){
     d.acc[cat]=newAcc(locked,u);
   }
   return d;
+}
+function pullOptions(liftId){
+  if(PULL_CHOICES[liftId]) return PULL_CHOICES[liftId];
+  const b=LOCKED_PULL[liftId]; return b?[b].concat(HOME_ALT[b]?[HOME_ALT[b]]:[]):[];
 }
 function pullStartWeight(liftId,name){
   if(liftId==='press') return S.pullupWeight;
@@ -605,15 +639,19 @@ function renderToday(){
   html+=`<div class="card"><h2>Assistance <span class="sub">25–50 reps per slot</span></h2>`;
   if(d.pull){
     const lu=lastUseText(d.pull.name);
-    const uni=UNILATERAL.has(d.pull.name), pbb=isBB(d.pull.name);
+    const uni=UNILATERAL.has(d.pull.name);
+    const base=LOCKED_PULL[d.liftId], alt=!PULL_CHOICES[d.liftId]&&HOME_ALT[base];
     html+=`<div class="accslot">
       <div class="cat">${uni?'Single-leg — non-negotiable · reps per leg':'Pull — non-negotiable'}</div>
+      ${alt?`<div class="seg locseg">
+        <button data-loc="${esc(base)}" class="${d.pull.name===base?'on':''}">Gym</button>
+        <button data-loc="${esc(alt)}" class="${d.pull.name===alt?'on':''}">Home</button></div>`:''}
       <div class="row">${PULL_CHOICES[d.liftId]
         ?`<select class="grow" id="pullSel">${PULL_CHOICES[d.liftId].map(n=>
             `<option ${n===d.pull.name?'selected':''}>${esc(n)}</option>`).join('')}</select>`
         :`<b class="grow">${d.pull.name}</b>`}
         <input type="number" inputmode="decimal" style="width:92px" id="pullWt"
-          placeholder="${d.liftId==='press'?'+':''}${pbb?unitLabel():'load'}" value="${esc(pbb?wOut(d.pull.weight):d.pull.weight)}"></div>
+          placeholder="${d.liftId==='press'?'+':''}load" value="${esc(exOut(d.pull.name,d.pull.weight))}">${unitBtn(d.pull.name,'pull')}</div>
       ${pullupHint?`<div class="banner">${pullupHint}</div>`:''}
       <div class="repgrid">${d.pull.reps.map((r,i)=>
         `<input type="number" inputmode="numeric" data-pullrep="${i}" placeholder="s${i+1}" value="${esc(r)}">`).join('')}</div>
@@ -626,7 +664,6 @@ function renderToday(){
     const sets=accSets(a);
     const locked=S.locks.map[lockKey(d.liftId,cat)];
     const lu=a.name?lastUseText(a.name):'';
-    const bb=isBB(a.name);
     html+=`<div class="accslot"><div class="cat">${CATLABEL[cat]}${locked?' — locked this cycle':''}</div>`;
     if(locked){
       html+=`<div class="lockrow"><b>${locked}</b>
@@ -643,7 +680,8 @@ function renderToday(){
             ${BANDS.map(b=>`<option ${a.band===b?'selected':''}>${esc(b)}</option>`).join('')}
           </select>`:'';
     html+=`<div class="acc-inputs">${bandSel}
-        <input type="number" inputmode="decimal" data-accwt="${cat}" placeholder="${BW_MOVES.has(a.name)?`+${unitLabel()} added (0 = bodyweight)`:isBand(a.name)?'load (if any)':`load${bb?` (${unitLabel()})`:''}`}" value="${esc(bb?wOut(a.weight):a.weight)}">
+        <input type="number" inputmode="decimal" data-accwt="${cat}" placeholder="${BW_MOVES.has(a.name)?'+ added (0 = bodyweight)':isBand(a.name)?'load (if any)':'load'}" value="${esc(exOut(a.name,a.weight))}">
+        ${a.name?unitBtn(a.name,'acc:'+cat):''}
       </div>
       <div class="repgrid">${sets.map((r,i)=>
         `<input type="number" inputmode="numeric" data-accset="${cat}:${i}" placeholder="s${i+1}" value="${esc(r)}">`).join('')}
@@ -675,7 +713,7 @@ function renderToday(){
   };
   bindUnitSeg();
   const pw=$('#pullWt');
-  if(pw) pw.oninput=()=>{d.pull.weight=isBB(d.pull.name)?wIn(pw.value):pw.value;save();};
+  if(pw) pw.oninput=()=>{d.pull.weight=exIn(d.pull.name,pw.value);save();};
   document.querySelectorAll('[data-pullrep]').forEach(inp=>inp.oninput=()=>{d.pull.reps[+inp.dataset.pullrep]=inp.value;save();});
   document.querySelectorAll('[data-accsel]').forEach(sel=>sel.onchange=()=>{
     const c=sel.dataset.accsel;
@@ -692,7 +730,22 @@ function renderToday(){
     save();keepScroll(render);});
   document.querySelectorAll('[data-accwt]').forEach(inp=>inp.oninput=()=>{
     const c=inp.dataset.accwt;
-    d.acc[c].weight=isBB(d.acc[c].name)?wIn(inp.value):inp.value;save();});
+    d.acc[c].weight=exIn(d.acc[c].name,inp.value);save();});
+  /* lb/kg button: the number in the box stays as typed and is re-read in the other unit */
+  document.querySelectorAll('[data-unit]').forEach(b=>b.onclick=()=>{
+    const key=b.dataset.unit, isPull=key==='pull', c=isPull?null:key.slice(4);
+    const slot=isPull?d.pull:d.acc[c], inp=isPull?$('#pullWt'):document.querySelector(`[data-accwt="${c}"]`);
+    if(!slot||!slot.name) return;
+    if(!S.exUnit) S.exUnit={};
+    S.exUnit[slot.name]=exUnit(slot.name)==='kg'?'lb':'kg';
+    slot.weight=exIn(slot.name,inp?inp.value:'');
+    save();keepScroll(render);});
+  document.querySelectorAll('[data-loc]').forEach(b=>b.onclick=()=>{
+    const n=b.dataset.loc; if(n===d.pull.name) return;
+    if(!S.pullChoice) S.pullChoice={};
+    S.pullChoice[d.liftId]=n;
+    d.pull={name:n, weight:pullStartWeight(d.liftId,n)||'', reps:d.pull.reps};
+    save();keepScroll(render);});
   document.querySelectorAll('[data-accband]').forEach(sel=>sel.onchange=()=>{
     d.acc[sel.dataset.accband].band=sel.value;save();});
   const ps=$('#pullSel');
@@ -846,7 +899,8 @@ function pullupSuggestion(liftId){
   const top=Math.max(...last.pull.reps.map(r=>+r||0));
   if(top>10){
     const w=+last.pull.weight||0;
-    return `Last time: top set ${top} reps @ ${w>0?`+${wOut(w)} ${unitLabel()}`:'bodyweight'} — add ${S.kgMode?'2.5 kg':'5 lb'} today.`;
+    const pn=last.pull.name;
+    return `Last time: top set ${top} reps @ ${w>0?`+${exOut(pn,w)} ${exUnit(pn)}`:'bodyweight'} — add ${exUnit(pn)==='kg'?'2.5 kg':'5 lb'} today.`;
   }
   return '';
 }
@@ -867,7 +921,7 @@ function renderDoneSession(h){
     <div style="font-size:15px;line-height:1.7">
       ${h.amrap?`Top set: <b>${h.amrap} × ${h.topWeight}</b> → e1RM <b>${h.e1rm}</b> lb<br>`:`Top set ${h.topWeight} lb<br>`}
       FSL: ${h.fslDone}/5${h.durationMin?` · ${h.durationMin} min`:''}${h.recovery!==''&&h.recovery!=null?` · recovery ${h.recovery}%`:''}<br>
-      ${h.pull?`${h.pull.name}: ${h.pull.reps.join('/')||'—'}${+h.pull.weight?` @ ${h.liftId==='press'?'+':''}${h.pull.weight}${isBB(h.pull.name)?' lb':''}`:''}<br>`:''}
+      ${h.pull?`${h.pull.name}: ${h.pull.reps.join('/')||'—'}${+h.pull.weight?` @ ${h.liftId==='press'?'+':''}${exOut(h.pull.name,h.pull.weight)} ${exUnit(h.pull.name)}`:''}<br>`:''}
       ${accs||''}
       ${h.notes?`<div class="note"><i>${esc(h.notes)}</i></div>`:''}
     </div>
@@ -1114,7 +1168,7 @@ function bigChart(liftId){
 function sessBW(e){return +e.bw||+S.bodyweight||225;}   /* lb; older sessions use the current setting */
 function exVolume(name,e){
   const w=(+e.weight||0)+(BW_MOVES.has(name)?sessBW(e):0);
-  return Math.round((isBB(name)?+wOut(w):w)*e.total);
+  return Math.round((+exOut(name,w)||0)*e.total);
 }
 function exChart(name,log,metric){
   const pts=log.map(e=>({d:e.date,v:metric==='vol'?exVolume(name,e):e.total}));
@@ -1146,7 +1200,7 @@ function renderExHist(){
   const uni=UNILATERAL.has(name), bwm=BW_MOVES.has(name);
   const hasLoad=bwm||log.some(e=>+e.weight>0);
   if(!hasLoad) EXMETRIC='reps';
-  const unitTxt=isBB(name)?unitLabel():'';
+  const unitTxt=exUnit(name);
   const vUnit=`${unitTxt?unitTxt+' ':''}× reps`;
   let html=`<div class="card">
     <button class="btn ghost small" id="exBack">← Back</button>
@@ -1181,7 +1235,7 @@ function renderExHist(){
     const e=log[+c.dataset.pt];
     const lt=loadText(name,e.weight);
     $('#chartCap').innerHTML=`<b>${fmtDate(e.date)}</b> · ${e.sets?e.sets.join('/'):`${e.total} reps`}${lt?` @ ${lt}`:''}${e.band?` · ${e.band}`:''} · `+
-      (EXMETRIC==='vol'?`volume ${exVolume(name,e).toLocaleString()}${bwm?` (bw ${isBB(name)?wOut(sessBW(e))+' '+unitLabel():sessBW(e)})`:''}`:`${e.total} reps`);
+      (EXMETRIC==='vol'?`volume ${exVolume(name,e).toLocaleString()}${bwm?` (bw ${exOut(name,sessBW(e))} ${exUnit(name)})`:''}`:`${e.total} reps`);
   });
 }
 
@@ -1225,7 +1279,7 @@ function renderHistory(){
         :h.amrap?`${h.amrap} reps @ ${h.topWeight} → e1RM <b>${h.e1rm}</b> · FSL ${h.fslDone}/5`
         :`top set ${h.topWeight} · FSL ${h.fslDone}/5`}${h.durationMin?` · ${h.durationMin} min`:''}${h.recovery!==''&&h.recovery!=null?` · rec ${h.recovery}%`:''}</div>
       <div class="det">
-        ${h.pull?`${h.pull.name}: ${h.pull.reps.join('/')||'—'}${+h.pull.weight?` @ ${h.liftId==='press'?'+':''}${h.pull.weight}${isBB(h.pull.name)?' lb':''}`:''}<br>`:''}
+        ${h.pull?`${h.pull.name}: ${h.pull.reps.join('/')||'—'}${+h.pull.weight?` @ ${h.liftId==='press'?'+':''}${exOut(h.pull.name,h.pull.weight)} ${exUnit(h.pull.name)}`:''}<br>`:''}
         ${accs||(h.type?'':'no accessories logged')}${h.notes?`<br><i>${esc(h.notes)}</i>`:''}
       </div>
     </div>`;
