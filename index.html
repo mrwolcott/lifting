@@ -882,12 +882,15 @@ function renderToday(){
       ${alt?`<div class="seg locseg">
         <button data-loc="${esc(base)}" class="${d.pull.name===base?'on':''}">Gym</button>
         <button data-loc="${esc(alt)}" class="${d.pull.name===alt?'on':''}">Home</button></div>`:''}
-      <div class="row">${PULL_CHOICES[d.liftId]
-        ?`<select class="grow" id="pullSel">${PULL_CHOICES[d.liftId].map(n=>
+      ${PULL_CHOICES[d.liftId]
+        ?`<select id="pullSel">${PULL_CHOICES[d.liftId].map(n=>
             `<option ${n===d.pull.name?'selected':''}>${esc(n)}</option>`).join('')}</select>`
-        :`<b class="grow">${d.pull.name}</b>`}
-        <input type="number" inputmode="decimal" style="width:92px" id="pullWt"
-          placeholder="${d.liftId==='press'?'+':''}load" value="${esc(exOut(d.pull.name,d.pull.weight))}">${unitBtn(d.pull.name,'pull')}</div>
+        :`<div class="lockrow"><b>${d.pull.name}</b></div>`}
+      <div class="acc-inputs">
+        <input type="number" inputmode="decimal" id="pullWt"
+          placeholder="${BW_MOVES.has(d.pull.name)?'+ added (0 = bodyweight)':'load'}" value="${esc(exOut(d.pull.name,d.pull.weight))}">
+        ${unitBtn(d.pull.name,'pull')}
+      </div>
       ${pullupHint?`<div class="banner">${pullupHint}</div>`:''}
       <div class="repgrid">${d.pull.reps.map((r,i)=>
         `<input type="number" inputmode="numeric" data-pullrep="${i}" placeholder="s${i+1}" value="${esc(r)}">`).join('')}</div>
