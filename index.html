@@ -95,6 +95,9 @@
   .ready.green{background:#16301a;border-color:#2e7d32;color:#a5d6a7}
   .ready.amber{background:#3a2f14;border-color:var(--warn);color:#f0c060}
   .ready.red{background:#3a1a1a;border-color:#c0504d;color:#f2a7a5}
+  .vrow{display:flex;gap:10px;margin-top:10px}
+  .vrow label{flex:1;font-size:12px;color:var(--text2);display:flex;flex-direction:column;gap:4px}
+  .vrow input{width:100%}
   .tgt-on{color:var(--text);font-weight:600}
   .tgt-on::before{content:'▶ ';color:var(--accent)}
   .tgt-off{opacity:.55}
@@ -256,6 +259,8 @@ function defaults(){
     rack:{press:{h:'',s:''},dl:{h:'',s:''},bench:{h:'',s:''},squat:{h:'',s:''}},
     accEdits:{removed:{push:[],pull:[],arms:[],traps:[],legs:[],core:[]},
               added:{push:[],pull:[],arms:[],traps:[],legs:[],core:[]}},
+    vbtOn:{press:true,bench:true,dl:false,squat:false},  /* speed-adjusted max + rep prediction, per lift */
+    vbtLog:null,            /* summary of the last RepOne import */
     exUnit:{},              /* per-movement load unit override: {name:'lb'|'kg'} */
     keepAwake:true,
     bodyweight:225,
@@ -301,7 +306,8 @@ function rnd(w){
 }
 function e1rm(w,r){return r>0?Math.round(w*r*0.0333+w):0;}
 function lift(id){return LIFTS.find(l=>l.id===id);}
-function todayISO(){const d=new Date();return d.toISOString().slice(0,10);}
+/* local calendar date (not UTC, which rolls over at 5 pm Arizona time) */
+function todayISO(){const d=new Date(),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;}
 function fmtDate(iso){const [y,m,d]=iso.split('-');return `${+m}/${+d}/${String(y).slice(2)}`;}
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,7);}
 /* ---- units: state/history are always lb; kg is an entry/display layer ---- */
@@ -525,6 +531,232 @@ function getDraft(){
   return S.draft;
 }
 
+
+/* ---------------- Bar speed (RepOne) ----------------
+   Each imported session keeps a small summary on its history entry:
+     h.vbt = {src:'repone', start, sets:[{t,lb,n,vb,vl}], plus:{lb,n,rpe,v:[],partial}}
+   t: wu (slow warm-up) | lw (last warm-up, full intent) | ws (work set) | plus (+ set) | fsl
+   vb: best of the first 3 reps, vl: last rep (m/s, mean concentric velocity).
+   From those, per lift:
+     prof  speed-load line from lw/ws/plus sets            v = a + b*lb
+     tab   speed at k reps left, from + sets rated RPE 9+  (RPE 10 = 0 left, RPE 9 = 1 left)
+     lin   straight-line speed decay across those sets     v = a + b*k
+   Used only on lifts switched on in S.vbtOn (squat and deadlift stay on the standard formula). */
+const KG2LB=2.20462;
+const VBT_LIFT=[['bench',/bench/],['press',/overhead|ohp|press/],['squat',/squat/],['dl',/dead/]];
+const VBT_TAG={'warmup':'wu','last warmup':'lw','work set':'ws','last work set':'plus','fsl':'fsl'};
+let VCAL={};
+const vbtOn=id=>!!(S.vbtOn&&S.vbtOn[id]);
+const effE1=h=>h.e1rmV>0?h.e1rmV:(h.e1rm||0);         /* speed-adjusted when available, else the standard estimate */
+function linfit(pts){
+  const n=pts.length; if(n<2) return null;
+  let sx=0,sy=0,sxx=0,sxy=0;
+  for(const [x,y] of pts){sx+=x;sy+=y;sxx+=x*x;sxy+=x*y;}
+  const den=n*sxx-sx*sx; if(Math.abs(den)<1e-9) return null;
+  const b=(n*sxy-sx*sy)/den;
+  return {a:(sy-b*sx)/n,b};
+}
+function vcal(liftId){
+  if(VCAL[liftId]) return VCAL[liftId];
+  const ss=S.history.filter(h=>h.liftId===liftId&&h.vbt&&h.vbt.src==='repone');
+  const pts=[],days=new Set();
+  for(const h of ss) for(const st of (h.vbt.sets||[]))
+    if((st.t==='lw'||st.t==='ws'||st.t==='plus')&&st.vb>0){pts.push([st.lb,st.vb]);days.add(h.id);}
+  let prof=null;
+  if(pts.length>=6&&days.size>=2){const f=linfit(pts); if(f&&f.b<0) prof=f;}
+  const cs=ss.filter(h=>{const p=h.vbt.plus;return p&&!p.partial&&+p.rpe>=9&&p.v.length>=5;});
+  let tab=null,lin=null,delta=0;
+  if(cs.length>=2){
+    const kv=[],byk={},starts=[];
+    for(const h of cs){
+      const p=h.vbt.plus,left=+p.rpe>=9.5?0:1,n=p.v.length;
+      p.v.forEach((v,i)=>{const k=n-1-i+left;kv.push([k,v]);(byk[k]=byk[k]||[]).push(v);});
+      starts.push([Math.max(...p.v.slice(0,3)),n+left]);
+    }
+    const f=linfit(kv);
+    if(f&&f.b>0){
+      lin=f;
+      delta=starts.reduce((a,[vs,nf])=>a+(nf-(1+(vs-f.a)/f.b)),0)/starts.length;
+      const t=[];
+      for(let k=0;k<=6;k++){const a=byk[k];t.push(a&&a.length>=2?a.reduce((x,y)=>x+y,0)/a.length:null);}
+      if(t[0]==null&&t[1]!=null&&t[2]!=null) t[0]=Math.max(0.03,2*t[1]-t[2]);
+      const cut=t.indexOf(null); const tt=cut<0?t:t.slice(0,cut);
+      if(tt.length>=3){ for(let k=1;k<tt.length;k++) tt[k]=Math.max(tt[k],tt[k-1]); tab=tt; }
+    }
+  }
+  return VCAL[liftId]={prof,tab,lin,delta,nSess:ss.length,nPts:pts.length,nFail:cs.length,ready:!!(prof&&tab&&lin)};
+}
+const vbtReady=id=>vbtOn(id)&&vcal(id).ready;
+const leftTxt=(liftId,left)=>left>=vcal(liftId).tab.length-1?`${vcal(liftId).tab.length-1}+`:`about ${(+left).toFixed(1)}`;
+/* reps left in the tank from the speed of the last rep */
+function rirFromV(cal,v){
+  const t=cal.tab; if(!(v>0)) return null;
+  if(v<=t[0]) return 0;
+  for(let k=0;k<t.length-1;k++) if(v<=t[k+1]) return k+(v-t[k])/(t[k+1]-t[k]);
+  return t.length-1;
+}
+/* predicted + set: reps to failure at topW. s2V = best-rep speed on the set before it (optional) */
+function predictPlus(liftId,topW,s2Lb,s2V){
+  const c=vcal(liftId); if(!c.ready) return null;
+  let vs=c.prof.a+c.prof.b*topW;
+  const used=+s2V>0&&+s2Lb>0;
+  if(used) vs+=0.5*(+s2V-(c.prof.a+c.prof.b*s2Lb));   /* half of today's offset: one set is a noisy read */
+  const n=1+(vs-c.lin.a)/c.lin.b+c.delta;
+  if(!isFinite(n)) return null;
+  return {n:Math.max(1,Math.min(40,Math.round(n))),vs,used,off:used?+s2V-(c.prof.a+c.prof.b*s2Lb):0};
+}
+function lastRepV(h){
+  const v=h.vbt; if(!v) return null;
+  if(v.src==='repone'){ const p=v.plus; if(!p||p.partial||!p.v.length) return null;
+    return p.v[Math.min(p.v.length,h.amrap||p.v.length)-1]; }
+  return +v.lastV>0?+v.lastV:null;
+}
+/* refresh the speed-adjusted estimate on every session (cheap; the tables move as data comes in) */
+function recomputeVbt(){
+  VCAL={};
+  for(const h of S.history){
+    delete h.rir; delete h.e1rmV;
+    if(h.type||!(h.amrap>0)||!vbtReady(h.liftId)) continue;
+    const lv=lastRepV(h); if(lv==null) continue;
+    const r=rirFromV(vcal(h.liftId),lv); if(r==null) continue;
+    h.rir=+r.toFixed(1);
+    h.e1rmV=e1rm(h.topWeight,h.amrap+r);
+  }
+}
+function parseCSV(text){
+  const rows=[];let row=[],cur='',q=false;
+  const end=()=>{row.push(cur);cur='';if(row.some(c=>c.trim()!=='')) rows.push(row);row=[];};
+  for(let i=0;i<text.length;i++){
+    const ch=text[i];
+    if(q){ if(ch==='"'){ if(text[i+1]==='"'){cur+='"';i++;} else q=false; } else cur+=ch; }
+    else if(ch==='"') q=true;
+    else if(ch===','){row.push(cur);cur='';}
+    else if(ch==='\n'||ch==='\r'){ if(ch==='\r'&&text[i+1]==='\n') i++; end(); }
+    else cur+=ch;
+  }
+  if(cur!==''||row.length) end();
+  return rows;
+}
+function dayDiff(a,b){return Math.round((Date.parse(a+'T12:00:00')-Date.parse(b+'T12:00:00'))/864e5);}
+/* RepOne export (one row per rep) -> [{lift,date,start,sets:[{no,lb,tag,rpe,v:[]}]}] */
+function parseRepOne(text){
+  const rows=parseCSV(text.replace(/^\uFEFF/,''));
+  if(rows.length<2) throw new Error('empty');
+  const head=rows[0].map(c=>c.trim().toLowerCase());
+  const col=re=>head.findIndex(c=>re.test(c));
+  const ix={ex:col(/^exercise/),set:col(/^set$/),rep:col(/^rep$/),wt:col(/^weight/),unit:col(/^metric/),rpe:col(/rpe/),
+    tag:col(/^tags?$/),start:col(/start time/),v:col(/concentric avg velocity|^avg velocity/)};
+  for(const k of ['ex','set','rep','wt','start','v']) if(ix[k]<0) throw new Error('columns');
+  const sess=new Map(); let skipped=0;
+  for(let r of rows.slice(1)){
+    /* an unquoted "11/25/2026, 7:31:08 AM" splits into two cells: put it back together */
+    if(r.length===head.length+1&&/^\s*\d{1,2}\/\d{1,2}\/\d{4}\s*$/.test(r[ix.start]||''))
+      r=r.slice(0,ix.start).concat([r[ix.start]+','+r[ix.start+1]],r.slice(ix.start+2));
+    const name=(r[ix.ex]||'').trim().toLowerCase();
+    const lf=VBT_LIFT.find(([,re])=>re.test(name));
+    const v=parseFloat(r[ix.v]), wt=parseFloat(r[ix.wt]), start=(r[ix.start]||'').trim();
+    let date='';
+    const m=start.match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    if(m) date=`${m[3]}-${m[1].padStart(2,'0')}-${m[2].padStart(2,'0')}`;
+    else { const t=new Date(start); if(!isNaN(t)) date=`${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,'0')}-${String(t.getDate()).padStart(2,'0')}`; }
+    if(!lf||!(v>0)||!(wt>0)||!date){skipped++;continue;}
+    const lb=/kg/i.test(r[ix.unit]||'')?+(wt*KG2LB).toFixed(1):wt;
+    const key=start+'|'+lf[0];
+    if(!sess.has(key)) sess.set(key,{lift:lf[0],date,start,sets:new Map()});
+    const ss=sess.get(key).sets, no=parseInt(r[ix.set])||0;
+    if(!ss.has(no)) ss.set(no,{no,lb,tag:'',rpe:'',reps:[]});
+    const st=ss.get(no);
+    const tg=ix.tag>=0?(r[ix.tag]||'').trim().toLowerCase():''; if(VBT_TAG[tg]) st.tag=VBT_TAG[tg];
+    const rp=ix.rpe>=0?parseFloat(r[ix.rpe]):NaN; if(rp>0) st.rpe=rp;
+    st.reps.push([parseInt(r[ix.rep])||st.reps.length+1,v]);
+  }
+  const out=[...sess.values()].map(x=>({lift:x.lift,date:x.date,start:x.start,
+    sets:[...x.sets.values()].sort((a,b)=>a.no-b.no).map(st=>({no:st.no,lb:st.lb,tag:st.tag,rpe:st.rpe,
+      v:st.reps.sort((a,b)=>a[0]-b[0]).map(p=>p[1])}))}));
+  out.sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);
+  return {sessions:out,skipped};
+}
+/* match each RepOne session to a logged session (same lift, + set load, nearest date) and store its summary */
+function importRepOne(text){
+  const {sessions,skipped}=parseRepOne(text);
+  const log={when:todayISO(),matched:0,unmatched:[],partial:[],dated:0,skipped};
+  const claimed=new Set(), redate=[];
+  for(const rs of sessions){
+    const hasTop=h=>rs.sets.some(st=>Math.abs(st.lb-h.topWeight)<=3);
+    let cands=S.history.filter(h=>!h.type&&h.liftId===rs.lift&&!claimed.has(h.id)&&hasTop(h));
+    let h=cands.find(x=>x.vbt&&x.vbt.start===rs.start);
+    if(!h){
+      /* logged dates can trail the real one (older versions stamped the day the screen first opened) */
+      cands=cands.filter(x=>{const dd=dayDiff(x.date,rs.date);return dd>=-10&&dd<=1;})
+        .sort((a,b)=>Math.abs(dayDiff(a.date,rs.date))-Math.abs(dayDiff(b.date,rs.date)));
+      h=cands[0];
+    }
+    const label=`${lift(rs.lift).name.split(' ').pop()} ${fmtDate(rs.date)}`;
+    if(!h){log.unmatched.push(label);continue;}
+    claimed.add(h.id);
+    const near=st=>Math.abs(st.lb-h.topWeight)<=3;
+    let pi=rs.sets.findIndex(st=>st.tag==='plus'&&near(st));
+    if(pi<0) pi=rs.sets.findIndex(near);
+    const tagged=rs.sets.some(st=>st.tag);
+    const sets=rs.sets.map((st,i)=>{
+      /* untagged export: the three sets before the + set are last warm-up, work, work */
+      let t;
+      if(i===pi) t='plus';
+      else if(tagged&&st.tag) t=st.tag==='plus'?'ws':st.tag;
+      else t=i>pi?'fsl':i===pi-3?'lw':i>pi-3?'ws':'wu';
+      return {t,lb:st.lb,n:st.v.length,vb:Math.max(...st.v.slice(0,3)),vl:st.v[st.v.length-1]};
+    });
+    const ps=rs.sets[pi];
+    const partial=h.amrap>0&&ps.v.length<h.amrap;
+    h.vbt={src:'repone',start:rs.start,sets,plus:{lb:ps.lb,n:ps.v.length,rpe:ps.rpe,v:ps.v.slice(),partial}};
+    if(partial) log.partial.push(`${label} (${ps.v.length} of ${h.amrap} reps)`);
+    if(h.date!==rs.date){h.date=rs.date;log.dated++;redate.push(h);}
+    log.matched++;
+  }
+  recomputeVbt();
+  if(S.sheetsUrl) for(const h of redate) S.queue.push(entryToRow(h));   /* corrected dates go to the Sheet too */
+  S.vbtLog=log; save();
+  return log;
+}
+function vbtStatus(liftId){
+  const c=vcal(liftId);
+  if(!c.nSess) return 'no RepOne data yet';
+  const base=`${c.nSess} session${c.nSess===1?'':'s'} · ${c.nFail} set${c.nFail===1?'':'s'} to RPE 9+`;
+  if(c.ready) return `${base} · calibrated`;
+  if(c.nFail<2) return `${base} · needs ${2-c.nFail} more + set${2-c.nFail===1?'':'s'} taken to RPE 9+`;
+  return `${base} · needs more sessions`;
+}
+/* recovery vs performance: each lift's e1RM against its own trend line, pooled across lifts */
+function recoveryStat(){
+  const rows=[];
+  for(const L of LIFTS){
+    const hs=S.history.filter(h=>h.liftId===L.id&&!h.type&&effE1(h)>0&&h.amrap>0&&h.recovery!==''&&h.recovery!=null);
+    if(hs.length<3) continue;
+    const f=linfit(hs.map((h,i)=>[i,effE1(h)])); if(!f) continue;
+    const mean=hs.reduce((a,h)=>a+effE1(h),0)/hs.length;
+    hs.forEach((h,i)=>rows.push({rec:+h.recovery,dev:(effE1(h)-(f.a+f.b*i))/mean*100}));
+  }
+  if(rows.length<6) return null;
+  const n=rows.length,mx=rows.reduce((a,r)=>a+r.rec,0)/n,my=rows.reduce((a,r)=>a+r.dev,0)/n;
+  let sxy=0,sxx=0,syy=0;
+  for(const r of rows){sxy+=(r.rec-mx)*(r.dev-my);sxx+=(r.rec-mx)**2;syy+=(r.dev-my)**2;}
+  const r=sxx>0&&syy>0?sxy/Math.sqrt(sxx*syy):0;
+  const tiers={red:[],amber:[],green:[]};
+  rows.forEach(x=>tiers[recTier(x.rec)].push(x.dev));
+  const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
+  return {n,r,tiers:{red:[avg(tiers.red),tiers.red.length],amber:[avg(tiers.amber),tiers.amber.length],green:[avg(tiers.green),tiers.green.length]}};
+}
+function recoveryCard(){
+  const st=recoveryStat(); if(!st) return '';
+  const a=Math.abs(st.r);
+  const verdict=a<0.3?'No pattern yet':a<0.5?`Weak pattern (${st.r>0?'higher recovery, better days':'higher recovery, worse days'})`:`Clear pattern (${st.r>0?'higher recovery, better days':'higher recovery, worse days'})`;
+  const cell=(lab,[v,c])=>`<div class="kv" style="margin:4px 0"><label>${lab} <span style="color:var(--muted)">(${c})</span></label><b>${v==null?'—':(v>=0?'+':'')+v.toFixed(1)+'%'}</b></div>`;
+  return `<div class="card"><h2>Recovery vs performance <span class="sub">${st.n} sessions</span></h2>
+    <div style="font-size:15px"><b>${verdict}</b> · r = ${st.r.toFixed(2)}</div>
+    ${cell('Low days',st.tiers.red)}${cell('Moderate days',st.tiers.amber)}${cell('Green days',st.tiers.green)}
+    <p class="note">Each session's est. 1RM against that lift's own trend line, grouped by your Morpheus thresholds.${st.n<40?' Small sample: treat it as a running tally.':''}</p></div>`;
+}
+
 /* ---------------- Views ---------------- */
 let TAB='today';
 let EXPANDED=null; /* expanded chart lift id */
@@ -547,6 +779,7 @@ function setPtrLabel(){
   $('#ptrLabel').textContent=t;
 }
 function render(){
+  VCAL={};
   setPtrLabel();
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===TAB));
   if(TAB==='today') renderToday();
@@ -621,8 +854,11 @@ function renderToday(){
         ${i===2?`<input class="amrap" type="number" inputmode="numeric" id="amrap" placeholder="reps" value="${esc(d.amrap)}">`:''}
         <button class="chk ${d.main[i]?'on':''}" data-main="${i}">✓</button>
       </div>`).join('')}
-    <div class="e1rm" id="e1rmLine">${d.amrap?e1rmLine(wts[2],+d.amrap):''}</div>
-    <div id="readyWrap">${readinessBox(d.liftId,wts[2],d.recovery,wk.reps[2])}${beatLine(d.liftId,wts[2],recTier(d.recovery))}</div>
+    <div class="e1rm" id="e1rmLine">${d.amrap?e1rmLine(wts[2],+d.amrap,d):''}</div>
+    ${vbtReady(d.liftId)?`<div class="vrow">
+      <label>Set 2 best rep<input type="number" inputmode="decimal" step="0.01" id="s2v" placeholder="m/s" value="${esc(d.s2V??'')}"></label>
+      <label>+ set last rep<input type="number" inputmode="decimal" step="0.01" id="lastv" placeholder="m/s" value="${esc(d.lastV??'')}"></label></div>`:''}
+    <div id="readyWrap">${readyHtml(d,wts,wk)}</div>
     ${exNote(L.name)}
   </div>
 
@@ -705,12 +941,15 @@ function renderToday(){
   document.querySelectorAll('[data-main]').forEach(b=>b.onclick=()=>{const i=+b.dataset.main;d.main[i]=!d.main[i];b.classList.toggle('on',d.main[i]);save();});
   document.querySelectorAll('[data-fsl]').forEach(b=>b.onclick=()=>{const i=+b.dataset.fsl;d.fsl[i]=!d.fsl[i];b.classList.toggle('on',d.fsl[i]);save();});
   const am=$('#amrap');
-  if(am) am.oninput=()=>{d.amrap=am.value;$('#e1rmLine').innerHTML=d.amrap?e1rmLine(wts[2],+d.amrap):'';save();};
+  if(am) am.oninput=()=>{d.amrap=am.value;$('#e1rmLine').innerHTML=d.amrap?e1rmLine(wts[2],+d.amrap,d):'';save();};
   const ri=$('#recIn');
   if(ri) ri.oninput=()=>{
     d.recovery=cleanRec(ri.value); save();
-    $('#readyWrap').innerHTML=readinessBox(d.liftId,wts[2],d.recovery,wk.reps[2])+beatLine(d.liftId,wts[2],recTier(d.recovery));
+    $('#readyWrap').innerHTML=readyHtml(d,wts,wk);
   };
+  const s2=$('#s2v'), lv=$('#lastv');
+  if(s2) s2.oninput=()=>{d.s2V=s2.value;save();$('#readyWrap').innerHTML=readyHtml(d,wts,wk);};
+  if(lv) lv.oninput=()=>{d.lastV=lv.value;save();$('#e1rmLine').innerHTML=d.amrap?e1rmLine(wts[2],+d.amrap,d):'';};
   bindUnitSeg();
   const pw=$('#pullWt');
   if(pw) pw.oninput=()=>{d.pull.weight=exIn(d.pull.name,pw.value);save();};
@@ -780,9 +1019,35 @@ function accOptions(cat,selected){
   }
   return html;
 }
-function e1rmLine(w,r){
+function e1rmLine(w,r,d){
   if(!r||r<1) return '';
-  return `AMRAP ${r} @ ${dispW(w)} → est. 1RM <b>${dispW(e1rm(w,r))}</b> ${unitLabel()}`;
+  let out=`AMRAP ${r} @ ${dispW(w)} → est. 1RM <b>${dispW(e1rm(w,r))}</b> ${unitLabel()}`;
+  if(d&&vbtReady(d.liftId)&&+d.lastV>0){
+    const left=rirFromV(vcal(d.liftId),+d.lastV);
+    out+=`<br>Last rep ${(+d.lastV).toFixed(2)} m/s, ${leftTxt(d.liftId,left)} left → speed-adjusted <b>${dispW(e1rm(w,r+left))}</b> ${unitLabel()}`;
+  }
+  return out;
+}
+/* target box under the + set: bar speed drives it on calibrated lifts, Morpheus recovery on the rest */
+function readyHtml(d,wts,wk){
+  if(!vbtReady(d.liftId))
+    return readinessBox(d.liftId,wts[2],d.recovery,wk.reps[2])+beatLine(d.liftId,wts[2],recTier(d.recovery));
+  const p=predictPlus(d.liftId,wts[2],wts[1],d.s2V), bd=beatData(d.liftId);
+  const base=String(wk.reps[2]).replace('+','');
+  let tier='amber',msg='';
+  if(p){
+    const needB=bd?needReps(effE1(bd.best),wts[2]):0, needL=bd?needReps(effE1(bd.last),wts[2]):0;
+    msg=`<b>Predicted about ${p.n} reps to failure</b> (${Math.max(1,p.n-2)}–${p.n+2}) `+
+      (p.used?'from set 2 speed.':'from your speed profile. Add set 2 speed to sharpen it.');
+    if(!bd){tier='green';msg+=' Push the + set.';}
+    else if(p.n>=needB){tier='green';msg+=` All-time best is in range: <b>${needB}+ reps</b>.`;}
+    else if(p.n>=needL){tier='amber';msg+=` Beat last session: <b>${needL}+ reps</b>.`;}
+    else if(p.used&&p.off<=-0.04){tier='red';msg+=` Bar speed is down today (${p.off.toFixed(2)} m/s against your norm): take the prescribed <b>${base}</b> and what moves well, no grinders.`;}
+    else {tier='';msg+=` Realistic target: <b>about ${Math.max(+base||1,p.n-1)} reps</b>, leaving one. Beating last session would take ${needL}.`;}
+  }
+  const rt=recTier(d.recovery);
+  const ctx=rt?`<div class="note" style="margin-top:6px">Morpheus ${d.recovery}% (${rt==='green'?'green':rt==='amber'?'moderate':'low'}) is context only on this lift; bar speed sets the target.</div>`:'';
+  return `<div class="ready ${tier}">${msg}</div>${ctx}`+beatLine(d.liftId,wts[2],p&&bd&&tier?tier:null);
 }
 function sessionEntry(cycle,week,liftId){
   for(let i=S.history.length-1;i>=0;i--){
@@ -825,7 +1090,7 @@ function beatData(liftId){
   const last=lastMain(liftId); if(!last) return null;
   let best=last;
   for(const h of S.history){
-    if(h.liftId===liftId&&h.e1rm>0&&h.amrap>0&&h.e1rm>best.e1rm) best=h;
+    if(h.liftId===liftId&&h.e1rm>0&&h.amrap>0&&effE1(h)>effE1(best)) best=h;
   }
   return {last,best,same:best.id===last.id};
 }
@@ -839,8 +1104,8 @@ function beatLine(liftId,topW,tier){
   const bd=beatData(liftId); if(!bd) return '';
   const row=(h,label,cls)=>{
     const tag=h.type==='tmtest'?'TM test':`W${h.week+1}`;
-    const need=needReps(h.e1rm,topW);
-    return `<span class="${cls}">${label} (${tag} ${fmtDate(h.date)}): <b>${h.amrap} × ${dispW(h.topWeight)}</b> → e1RM ${dispW(h.e1rm)}
+    const need=needReps(effE1(h),topW);
+    return `<span class="${cls}">${label} (${tag} ${fmtDate(h.date)}): <b>${h.amrap} × ${dispW(h.topWeight)}</b>${h.e1rmV>0?` (~${h.rir} left)`:''} → e1RM ${dispW(effE1(h))}
       · beat: <b>${need}+ reps</b> @ ${dispW(topW)} → ${dispW(e1rm(topW,need))} ${unitLabel()}</span>`;
   };
   /* which target the readiness tier points at */
@@ -859,10 +1124,10 @@ function readinessBox(liftId,topW,rec,setReps){
   let msg;
   if(tier==='green'){
     msg=`<b>Green light (${rec}%)</b> — chase the all-time best`+
-      (bd?`: <b>${needReps(bd.best.e1rm,topW)}+ reps</b>.`:'. Push the + set.');
+      (bd?`: <b>${needReps(effE1(bd.best),topW)}+ reps</b>.`:'. Push the + set.');
   } else if(tier==='amber'){
     msg=`<b>Moderate (${rec}%)</b> — beat last session`+
-      (bd?`: <b>${needReps(bd.last.e1rm,topW)}+ reps</b>, then stop.`:'. Solid + set, no grinders.');
+      (bd?`: <b>${needReps(effE1(bd.last),topW)}+ reps</b>, then stop.`:'. Solid + set, no grinders.');
   } else {
     msg=`<b>Low (${rec}%)</b> — hit the prescribed <b>${base}</b>, leave reps in the tank. No chasing today.`;
   }
@@ -920,6 +1185,7 @@ function renderDoneSession(h){
     <h2>Completed ${fmtDate(h.date)}</h2>
     <div style="font-size:15px;line-height:1.7">
       ${h.amrap?`Top set: <b>${h.amrap} × ${h.topWeight}</b> → e1RM <b>${h.e1rm}</b> lb<br>`:`Top set ${h.topWeight} lb<br>`}
+      ${h.e1rmV>0?`Bar speed: last rep ${lastRepV(h).toFixed(2)} m/s, ${leftTxt(h.liftId,h.rir)} left → speed-adjusted <b>${h.e1rmV}</b> lb<br>`:''}
       FSL: ${h.fslDone}/5${h.durationMin?` · ${h.durationMin} min`:''}${h.recovery!==''&&h.recovery!=null?` · recovery ${h.recovery}%`:''}<br>
       ${h.pull?`${h.pull.name}: ${h.pull.reps.join('/')||'—'}${+h.pull.weight?` @ ${h.liftId==='press'?'+':''}${exOut(h.pull.name,h.pull.weight)} ${exUnit(h.pull.name)}`:''}<br>`:''}
       ${accs||''}
@@ -1019,7 +1285,7 @@ function tmVerdict(tm,reps){
 function finishOverrideDay(d,wts,tm,isTest){
   const o=S.override;
   S.history.push({
-    id:uid(), date:d.date, cycle:S.pointer.cycle, week:-1,
+    id:uid(), date:todayISO(), cycle:S.pointer.cycle, week:-1,
     type:isTest?'tmtest':'deload', liftId:d.liftId, tm,
     topWeight:isTest?tm:wts[2], amrap:isTest?(+d.tmReps||0):0,
     e1rm:isTest?e1rm(tm,+d.tmReps||0):0,
@@ -1041,7 +1307,8 @@ function finishOverrideDay(d,wts,tm,isTest){
 function finishSession(d,wts){
   ensureLocks();
   const entry={
-    id:uid(), date:d.date, cycle:S.pointer.cycle, week:S.pointer.week, liftId:d.liftId, tm:S.tms[d.liftId],
+    id:uid(), date:todayISO(), /* the day it is finished, not the day this screen first opened */
+    cycle:S.pointer.cycle, week:S.pointer.week, liftId:d.liftId, tm:S.tms[d.liftId],
     topWeight:wts[2], amrap:+d.amrap||0, e1rm:e1rm(wts[2],+d.amrap||0),
     mainDone:d.main.filter(Boolean).length, fslDone:d.fsl.filter(Boolean).length,
     pull:d.pull?{name:d.pull.name,weight:d.pull.weight,reps:d.pull.reps.filter(r=>r!=='').map(Number)}:null,
@@ -1054,7 +1321,9 @@ function finishSession(d,wts){
     bw:+S.bodyweight||225,
     recovery:cleanRec(d.recovery),
   };
+  if(+d.s2V>0||+d.lastV>0) entry.vbt={src:'manual',s2V:+d.s2V||'',lastV:+d.lastV||''};   /* typed in from the RepOne screen; an import replaces it */
   S.history.push(entry);
+  recomputeVbt();
   queueLastEntry();
   if(d.liftId==='press'&&d.pull) S.pullupWeight=+d.pull.weight||0;
   if(d.liftId==='bench'&&d.pull&&d.pull.name==='Pendlay Row') S.pendlayWeight=d.pull.weight;
@@ -1139,7 +1408,7 @@ function spark(vals){
   </svg>`;
 }
 function bigChart(liftId){
-  const data=S.history.filter(h=>h.liftId===liftId&&h.e1rm>0).map(h=>({d:h.date,v:h.e1rm}));
+  const data=S.history.filter(h=>h.liftId===liftId&&h.e1rm>0).map(h=>({d:h.date,v:effE1(h)}));
   if(!data.length) return `<p class="note">No AMRAP data yet for this lift.</p>`;
   const W=340,H=180,L=40,R=14,T=14,B=26;
   const vals=data.map(p=>p.v);
@@ -1243,7 +1512,7 @@ function renderHistory(){
   let html='';
   html+=`<h3 class="sec">Estimated 1RM by lift <span style="text-transform:none;letter-spacing:0">— tap a lift for the full graph</span></h3>`;
   for(const L of LIFTS){
-    const es=S.history.filter(h=>h.liftId===L.id&&h.e1rm>0).map(h=>h.e1rm);
+    const es=S.history.filter(h=>h.liftId===L.id&&h.e1rm>0).map(h=>effE1(h));
     const cur=es.length?es[es.length-1]:null;
     const open=EXPANDED===L.id;
     html+=`<div class="card liftcard" data-lift="${L.id}">
@@ -1251,7 +1520,7 @@ function renderHistory(){
         <div class="meta"><div class="nm">${L.name}</div>
           <div class="tm">TM ${S.tms[L.id]||'—'}</div>
           ${open?'':spark(es.slice(-12))}</div>
-        <div class="hero"><div class="val">${cur??'—'}</div><div class="lbl">est. 1RM</div></div>
+        <div class="hero"><div class="val">${cur??'—'}</div><div class="lbl">est. 1RM${vbtReady(L.id)?' · speed-adjusted':''}</div></div>
       </div>
       ${open?bigChart(L.id):''}
     </div>`;
@@ -1264,6 +1533,7 @@ function renderHistory(){
       <div>Last: <b>${pu.pull.reps.join(' / ')}</b> ${w>0?`@ +${w} lb`:'@ bodyweight'}</div>
       <p class="note">${top>10?'Over 10 on the top set — add 5 lb next press day.':'Under 10 — hold the load and build reps.'}</p></div>`;
   }
+  html+=recoveryCard();
   html+=`<h3 class="sec">Sessions (${S.history.length})</h3><div class="card" id="sessList">`;
   if(!S.history.length) html+=`<p class="note" style="margin:0">Nothing logged yet.</p>`;
   [...S.history].reverse().slice(0,80).forEach((h,i)=>{
@@ -1276,7 +1546,7 @@ function renderHistory(){
       <div style="font-size:13px;color:var(--text2);margin-top:2px">
         ${h.type==='tmtest'?`TM ${h.tm} × ${h.amrap||'—'}${h.e1rm?` → e1RM <b>${h.e1rm}</b>`:''}`
         :h.type==='deload'?`deload — top set ${h.topWeight}`
-        :h.amrap?`${h.amrap} reps @ ${h.topWeight} → e1RM <b>${h.e1rm}</b> · FSL ${h.fslDone}/5`
+        :h.amrap?`${h.amrap} reps @ ${h.topWeight} → e1RM <b>${h.e1rm}</b>${h.e1rmV>0?` · ~${h.rir} left → <b>${h.e1rmV}</b>`:''} · FSL ${h.fslDone}/5`
         :`top set ${h.topWeight} · FSL ${h.fslDone}/5`}${h.durationMin?` · ${h.durationMin} min`:''}${h.recovery!==''&&h.recovery!=null?` · rec ${h.recovery}%`:''}</div>
       <div class="det">
         ${h.pull?`${h.pull.name}: ${h.pull.reps.join('/')||'—'}${+h.pull.weight?` @ ${h.liftId==='press'?'+':''}${exOut(h.pull.name,h.pull.weight)} ${exUnit(h.pull.name)}`:''}<br>`:''}
@@ -1329,7 +1599,20 @@ function renderSettings(){
     <div class="kv"><label>Low below</label>
       <input type="number" inputmode="numeric" id="s-rlo" value="${(S.readiness||{}).lo??70}"></div>
     <p class="note">Green: chase the all-time best on the + set. Between: beat last session.
-    Low: prescribed reps only. Starting values — tune once you have a cycle or two of data.</p>
+    Low: prescribed reps only. On lifts with bar speed switched on below, recovery is shown as context and bar speed sets the target.</p>
+  </div>
+  <div class="card"><h2>Bar speed <span class="sub">RepOne</span></h2>
+    <button class="btn ghost" id="vbtBtn">Import RepOne CSV</button>
+    <input type="file" id="vbtFile" accept=".csv,text/csv,text/comma-separated-values,text/plain" style="display:none">
+    ${S.vbtLog?`<p class="note">Last import ${fmtDate(S.vbtLog.when)}: <b>${S.vbtLog.matched} sessions matched</b>${S.vbtLog.dated?`, ${S.vbtLog.dated} dates corrected`:''}.
+      ${S.vbtLog.partial.length?`<br>Tether dropped reps (left out of the calibration): ${S.vbtLog.partial.map(esc).join('; ')}.`:''}
+      ${S.vbtLog.unmatched.length?`<br>No logged session found for: ${S.vbtLog.unmatched.map(esc).join('; ')}.`:''}</p>`:''}
+    ${LIFTS.map(l=>`<label class="kv" style="cursor:pointer"><span style="flex:1"><b>${l.name}</b><br>
+      <span style="font-size:12px;color:var(--muted)">${vbtStatus(l.id)}</span></span>
+      <input type="checkbox" data-vbton="${l.id}" ${vbtOn(l.id)?'checked':''} style="width:22px;height:22px;flex:none"></label>`).join('')}
+    <p class="note">Checked and calibrated lifts get a speed-adjusted max (reps plus the reps bar speed says were left) and a
+    + set rep prediction. Unchecked lifts keep the standard formula and the recovery tiers; their speed data is still stored.
+    Re-importing the same export is safe.</p>
   </div>
   <div class="card"><h2>Deload schedule</h2>
     <div class="kv"><label>Mode</label>
@@ -1425,6 +1708,20 @@ function renderSettings(){
     S.sheetsUrl=$('#s-sheets').value.trim();
     S.queue=S.history.map(entryToRow);save();attemptSync(true);
   };
+  $('#vbtBtn').onclick=()=>$('#vbtFile').click();
+  $('#vbtFile').onchange=e=>{
+    const f=e.target.files[0];if(!f)return;
+    const r=new FileReader();
+    r.onload=()=>{
+      try{ const log=importRepOne(String(r.result)); render(); flash(`${log.matched} RepOne sessions matched`); attemptSync(); }
+      catch(_){flash('Not a RepOne export');}
+    };
+    r.readAsText(f);
+  };
+  document.querySelectorAll('[data-vbton]').forEach(cb=>cb.onchange=()=>{
+    if(!S.vbtOn) S.vbtOn={};
+    S.vbtOn[cb.dataset.vbton]=cb.checked; recomputeVbt(); save(); keepScroll(render);
+  });
   $('#exportBtn').onclick=()=>{
     downloadFile(JSON.stringify(S,null,1),`fsl531-backup-${todayISO()}.json`,'application/json');
   };
@@ -1444,7 +1741,7 @@ function renderSettings(){
       try{
         const data=JSON.parse(r.result);
         if(!data.tms||!data.pointer) throw 0;
-        S=Object.assign(defaults(),data);save();render();flash('Data imported');
+        S=Object.assign(defaults(),data);migrateNames(S);recomputeVbt();save();render();flash('Data imported');
       }catch(_){flash('Not a valid backup file');}
     };
     r.readAsText(f);
@@ -1515,7 +1812,7 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{TAB=b.dataset.
 function draftDirty(d){
   if(!d) return false;
   return (d.main&&d.main.some(Boolean))||d.amrap||(d.fsl&&d.fsl.some(Boolean))||
-    (d.checks&&d.checks.some(Boolean))||d.tmReps||d.notes||(d.recovery!==''&&d.recovery!=null)||
+    (d.checks&&d.checks.some(Boolean))||d.tmReps||d.notes||d.s2V||d.lastV||(d.recovery!==''&&d.recovery!=null)||
     (d.pull&&d.pull.reps.some(r=>r!==''))||
     Object.values(d.acc||{}).some(a=>a&&(a.reps||(a.sets&&a.sets.some(x=>x!==''))));
 }
@@ -1528,6 +1825,7 @@ if(!S.override&&LIFTS.every(l=>S.tms[l.id]>0)){
     }
   }
 }
+recomputeVbt();
 render();
 attemptSync();
 acquireWake();
